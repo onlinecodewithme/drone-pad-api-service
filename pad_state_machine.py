@@ -45,6 +45,15 @@ _DOCKING_BRIDGE_TIMEOUT_BUFFER_S = 15.0
 # get here. Bounded so a genuinely dead link still fails in reasonable time.
 _DOCKING_CONNECT_WAIT_S = 20.0
 
+# Error message of a startup that couldn't place the pad. Also the marker
+# _resolve_startup_state() uses to tell that ERROR is still that one.
+_STARTUP_UNRESOLVED_MESSAGE = (
+    "Startup: could not determine pad position from limit switches. "
+    "Still re-checking — this clears by itself once they show a definite "
+    "open or closed position, or the next time open() or close() is called. "
+    "See GET /api/debug/limits."
+)
+
 
 # ---------------------------------------------------------------------------
 # Status snapshot
@@ -140,12 +149,7 @@ class PadStateMachine:
             self._error_message = None
         else:
             self._state = PadState.ERROR
-            self._error_message = (
-                "Startup: could not determine pad position from limit switches. "
-                "This will resolve automatically the next time open() or close() "
-                "is called — or check POST /api/debug/limits / jog to a known "
-                "limit and POST /api/reset to resolve it without moving anything."
-            )
+            self._error_message = _STARTUP_UNRESOLVED_MESSAGE
         self._active_motor: Optional[MotorId] = None
         self._last_command: Optional[str] = None
         self._last_command_time: Optional[datetime] = None
@@ -172,6 +176,19 @@ class PadStateMachine:
         # never alter a sequence that's already running.
         self._dock_mode: DockMode = settings.dock_mode
         logger.info("Dock mode: %s", self._dock_mode.value)
+
+        # Startup couldn't place the pad: keep looking in the background, so
+        # switches that only start reading correctly a while after boot don't
+        # leave an idle pad reporting ERROR until someone sends a command.
+        if inferred is None:
+            logger.warning(
+                "Startup: pad position not determined from limit switches (%s) — "
+                "will keep re-checking while idle",
+                self._describe_limit_switches(),
+            )
+            threading.Thread(
+                target=self._resolve_startup_state, name="pad-startup-resolve", daemon=True
+            ).start()
 
     # ----- Public API -----
 
@@ -617,9 +634,14 @@ class PadStateMachine:
 
         In PROPELLER_ONLY mode the docking motors are never used, so the
         sequence ends at OPEN once the lift is confirmed up.
+
+        Slide and lift run at empty_pad_speed_factor x speed when the
+        ultrasonic sensor reports no drone on the pad (see _move_speed).
         """
         mode = self._dock_mode  # fixed for the whole sequence
         try:
+            speed = self._move_speed(self._drone_on_pad(), "open")
+
             # Stage 1: Slide open (NEMA 23 forward)
             self._transition(PadState.OPENING_SLIDE, MotorId.OPENING)
             self._motor.run_until_limit(
@@ -628,6 +650,7 @@ class PadStateMachine:
                 limit_check=self._gpio.is_open_limit_triggered,
                 cancel_event=self._cancel_event,
                 pause_event=self._pause_event,
+                speed_factor=speed,
             )
 
             # Hard safety gate — never lift unless the slide-open is
@@ -651,6 +674,7 @@ class PadStateMachine:
                 limit_check=self._gpio.is_lift_upper_triggered,
                 cancel_event=self._cancel_event,
                 pause_event=self._pause_event,
+                speed_factor=speed,
             )
 
             # Hard safety gate — re-check the lift limit switch across multiple
@@ -703,7 +727,13 @@ class PadStateMachine:
         The dock step depends on the dock mode, read once at the start:
           FULL            DOCK: M2 → M1 → propeller open → propeller close
           PROPELLER_ONLY  PROPCYCLE: propeller open → propeller close only;
-                          the docking motors M1/M2 never move
+                          the docking motors M1/M2 never move. Skipped when
+                          the ESP32's ultrasonic sensor reports no drone on
+                          the pad (see _drone_on_pad); a sensor that can't
+                          tell never skips it.
+
+        Lift down and slide close run at empty_pad_speed_factor x speed when
+        the sensor reports an empty pad (see _move_speed).
 
         Used for every close() call — the normal path from OPEN, recovery
         from ERROR/an unknown starting position, and interrupting an
@@ -716,7 +746,19 @@ class PadStateMachine:
         """
         mode = self._dock_mode  # fixed for the whole sequence
         try:
-            if self._gpio.confirmed(self._gpio.is_lift_upper_triggered):
+            drone = self._drone_on_pad()  # one reading decides both the dock step and the speed
+            speed = self._move_speed(drone, "close")
+
+            run_dock_step = self._gpio.confirmed(self._gpio.is_lift_upper_triggered)
+            if not run_dock_step:
+                logger.info("Not lifted — skipping the dock step (%s), closing directly", mode.value)
+            elif mode == DockMode.PROPELLER_ONLY and drone is False:
+                logger.info("No drone on the pad — skipping the propeller closer")
+                with self._lock:
+                    self._log_event("propeller_closer_skipped_no_drone", self._state.value, self._state.value)
+                run_dock_step = False  # empty pad: no propellers to close, save the time
+
+            if run_dock_step:
                 # Stage 1: dock step over USB serial. Must complete before any
                 # motor moves — never lift down or slide close until it has.
                 # PadState.DOCKING covers both modes' dock step.
@@ -737,8 +779,6 @@ class PadStateMachine:
                     if not ok:
                         self._handle_error(f"DOCK failed — pad remains open, not closing: {message}")
                         return
-            else:
-                logger.info("Not lifted — skipping the dock step (%s), closing directly", mode.value)
 
             # Stage 2: Lift down (NEMA 17 reverse)
             self._transition(PadState.CLOSING_LIFT, MotorId.LIFT)
@@ -748,6 +788,7 @@ class PadStateMachine:
                 limit_check=self._gpio.is_lift_lower_triggered,
                 cancel_event=self._cancel_event,
                 pause_event=self._pause_event,
+                speed_factor=speed,
             )
 
             # Stage 3: Slide close (NEMA 23 reverse)
@@ -758,6 +799,7 @@ class PadStateMachine:
                 limit_check=self._gpio.is_close_limit_triggered,
                 cancel_event=self._cancel_event,
                 pause_event=self._pause_event,
+                speed_factor=speed,
             )
 
             # Done
@@ -817,6 +859,42 @@ class PadStateMachine:
             if time.monotonic() >= deadline:
                 return None
             time.sleep(0.5)
+
+    def _resolve_startup_state(self, interval_s: float = 1.0) -> None:
+        """
+        Background follow-up to a startup that couldn't place the pad.
+
+        Re-reads the limit switches until they agree on OPEN or CLOSED, then
+        adopts that state — the same motionless check reset_from_error() does.
+        Only ever replaces the untouched startup ERROR: it stops for good as
+        soon as anything else (a command, an E-stop, a real fault) has changed
+        the state or the error message, so it can never mask a later error.
+        """
+        def still_unresolved() -> bool:
+            return (
+                self._state == PadState.ERROR
+                and self._error_message is _STARTUP_UNRESOLVED_MESSAGE
+            )
+
+        while True:
+            time.sleep(interval_s)
+            with self._lock:
+                if not still_unresolved():
+                    return
+            state = self._infer_physical_state()
+            if state is None:
+                continue
+            with self._lock:
+                if not still_unresolved():
+                    return
+                thread = self._sequence_thread
+                if self._external_estop or (thread is not None and thread.is_alive()):
+                    return
+                self._state = state
+                self._error_message = None
+                self._log_event("STARTUP_RESOLVED", PadState.ERROR.value, state.value)
+            logger.info("Pad position resolved after startup: %s (verified via limit switches)", state.value)
+            return
 
     def _describe_limit_switches(self) -> str:
         """Human-readable snapshot of all four limit switches, for error messages."""
@@ -923,6 +1001,49 @@ class PadStateMachine:
             with self._lock:
                 if self._docking_future is future:
                     self._docking_future = None
+
+    def _drone_on_pad(self) -> Optional[bool]:
+        """
+        Ask the ESP32's ultrasonic sensor whether a drone is on the pad.
+
+        True / False when it's sure. None when it can't tell (sensor fault,
+        old firmware, link down, detection disabled). Callers must treat None
+        like True: skipping the propeller closer with a drone on the pad is
+        the failure to avoid, so only a confident False may skip it.
+        """
+        if not self._settings.drone_detect_enabled:
+            return None
+        # No _docking_precheck() here: its reconnect wait (up to
+        # _DOCKING_CONNECT_WAIT_S) would hold up an open that doesn't need the
+        # ESP32 at all. A link that's down just means "can't tell".
+        if self._docking is None or self._loop is None or not self._docking.is_connected:
+            logger.warning("Drone check skipped — dock controller not connected; treating the pad as occupied")
+            return None
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._docking.read_drone_presence(self._settings.drone_detect_max_cm), self._loop
+            )
+            present, detail = future.result(timeout=5.0)
+        except Exception as exc:
+            logger.warning("Drone check failed (%s) — treating the pad as occupied", exc)
+            return None
+        if present is None:
+            logger.warning("Drone check inconclusive: %s — treating the pad as occupied", detail)
+        else:
+            logger.info("Drone check: %s (%s)", "drone on the pad" if present else "pad empty", detail)
+        return present
+
+    def _move_speed(self, drone: Optional[bool], sequence: str) -> float:
+        """
+        Slide/lift speed multiple for a sequence: empty_pad_speed_factor
+        only when the sensor confidently reports an empty pad (False). A
+        drone on the pad, or no reading (None), keeps the configured speed.
+        """
+        factor = self._settings.empty_pad_speed_factor
+        if drone is False and factor > 1.0:
+            logger.info("Empty pad — %s at %.1fx motor speed", sequence, factor)
+            return factor
+        return 1.0
 
     def _reset_docking_best_effort(self) -> None:
         """Send RESET to the docking system during emergency_stop(). Never raises."""

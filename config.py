@@ -225,6 +225,20 @@ class Settings:
     # False: keep the last known state and only log a warning.
     estop_fail_safe: bool = False
 
+    # LED strip relay on the ESP32, lit while the lift's up limit is
+    # triggered. See lift_led.py.
+    lift_led_enabled: bool = True
+
+    # HC-SR04 on the ESP32: in propeller_only mode, close only runs the
+    # propeller closer if something is within drone_detect_max_cm. If the
+    # sensor can't give a reading the propeller closer runs anyway.
+    drone_detect_enabled: bool = True
+    drone_detect_max_cm: float = 30.0
+    # Slide and lift speed multiple for open/close when the sensor reports an
+    # empty pad. A drone on the pad, or no reading, keeps the configured
+    # speed. 1.0 disables the speed-up.
+    empty_pad_speed_factor: float = 1.5
+
     dock_mode_file: str = field(
         default_factory=lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), "dock_mode.json")
     )
@@ -401,6 +415,10 @@ def load_settings() -> Settings:
         estop_url=os.environ.get("DRONE_PAD_ESTOP_URL", "http://127.0.0.1:8770/estop"),
         estop_poll_interval_s=_env_float("DRONE_PAD_ESTOP_POLL_INTERVAL_S", 0.1),
         estop_fail_safe=_env_bool("DRONE_PAD_ESTOP_FAIL_SAFE", False),
+        lift_led_enabled=_env_bool("DRONE_PAD_LIFT_LED_ENABLED", True),
+        drone_detect_enabled=_env_bool("DRONE_PAD_DRONE_DETECT_ENABLED", True),
+        drone_detect_max_cm=_env_float("DRONE_PAD_DRONE_DETECT_MAX_CM", 30.0),
+        empty_pad_speed_factor=max(1.0, _env_float("DRONE_PAD_EMPTY_PAD_SPEED_FACTOR", 1.5)),
     )
     settings.dock_mode_file = os.environ.get("DRONE_PAD_DOCK_MODE_FILE", settings.dock_mode_file)
 

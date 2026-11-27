@@ -70,8 +70,10 @@ The ESP32 dock-lock controller docks/undocks the drone itself — separate motor
 | Direction | Line | Meaning |
 |---|---|---|
 | Pi → ESP32 | `DOCK`, `UNDOCK`, `PROPCYCLE`, `RESET`, `STATUS` | Commands. `PROPCYCLE` runs only the propeller closer (open → close). `JOG1`/`JOG2`/`JOG3` exist for bench tests only. |
+| Pi → ESP32 | `LEDON`, `LEDOFF` | Switch the LED strip relay (see Lift LED below). Accepted at any time, even mid-sequence |
+| ESP32 → Pi | `LED:ON` / `LED:OFF` | Reply to `LEDON` / `LEDOFF` |
 | ESP32 → Pi | `STATE:<state>` | Sent on every state change, and once at boot |
-| ESP32 → Pi | `[STATUS] State=<state> M1_undock=... Prop_close=...` | Reply to `STATUS`, includes limit switch readings |
+| ESP32 → Pi | `[STATUS] State=<state> M1_undock=... Prop_close=... Drone_dist=<cm\|FAR\|ERR> LED=<ON\|OFF>` | Reply to `STATUS`, includes limit switch readings, the ultrasonic drone reading and the LED relay state |
 | ESP32 → Pi | `System busy, cannot dock.` / `Unknown command...` | Command rejected — the Pi fails the command immediately |
 | ESP32 → Pi | `=== DOCKING SYSTEM STARTING ===` | Board rebooted — any in-flight command is failed |
 
@@ -80,6 +82,28 @@ Everything else the firmware prints is logged by the service as `Dock firmware: 
 A DOCK/UNDOCK only succeeds if it ends in the state it was meant to reach (`DOCKED` / `UNDOCKED`). Ending in `ERROR`, or in the opposite resting state, is a failure. While a command runs, the Pi also polls `STATUS` every 5 s as a backstop: a command the firmware never started fails within about 5 s instead of waiting out the full 120 s timeout.
 
 **Opening the port must not reset the ESP32.** The dev board's auto-reset circuit only fires when DTR and RTS differ. The kernel raises both together on open and drops both together on close, and `docking_controller.py` leaves pyserial's defaults alone. Don't toggle DTR/RTS individually on this port.
+
+### Lift LED
+
+An LED strip lights while the pad is fully lifted. It is switched by a relay on **ESP32 GPIO16**. The lift's up limit switch is on the Pi, so `lift_led.py` polls it every 50 ms and sends `LEDON` when the switch triggers and `LEDOFF` when it releases. Until the firmware confirms with `LED:ON`/`LED:OFF`, the command is re-sent every 2 s, which also turns the light back on after an ESP32 reboot or a reconnect. The relay is off at ESP32 boot and is switched off when the service shuts down.
+
+The Pi only sends `LEDON`/`LEDOFF` once the firmware's `STATUS` reply includes `LED=`. Older firmware would answer `Unknown command`, which could be taken as a rejection of an in-flight DOCK/UNDOCK, so with older firmware the Pi logs a warning instead of sending. `GET /api/status` reports a `lift_led` object. Disable with `DRONE_PAD_LIFT_LED_ENABLED=false`. Offline test: `venv/bin/python tests/test_lift_led.py`.
+
+### Drone detection (HC-SR04)
+
+An HC-SR04 ultrasonic sensor on the ESP32 (TRIG **GPIO17**, ECHO **GPIO34** through a 1k/2k voltage divider) reports `Drone_dist` in every `STATUS` reply: the median of its last 5 readings in cm, `FAR` when nothing is in range, or `ERR` for a sensor fault.
+
+In `propeller_only` mode, close checks it first:
+
+| Reading | Close does |
+|---|---|
+| ≤ `DRONE_PAD_DRONE_DETECT_MAX_CM` (default 30) | PROPCYCLE → lift down → slide close |
+| farther, or `FAR` | lift down → slide close (no propeller closer) |
+| `ERR`, no reading (old firmware), link down | PROPCYCLE anyway — a reading that can't tell never skips it |
+
+**Empty-pad speed-up.** Each open and close also reads the sensor once at the start. A confident "no drone" reading (beyond the threshold, or `FAR`) runs the slide and lift at `DRONE_PAD_EMPTY_PAD_SPEED_FACTOR`× speed (default 1.5; set 1.0 to turn it off). 2.0 was tried on 2026-11-25: the lift handled it, but the slide motor slipped steps (30–70% more pulses for the same travel). A drone on the pad, `ERR`, or a link that's down keeps the normal speed. A fast move runs its first 50 steps at the normal delay and measures the real step period, including Python and GPIO overhead (about 90 µs per step). It then picks the delay that makes the real rate exactly N× normal, and ramps up to it over 500 steps so the motor doesn't stall from a cold start. Fast moves have a 200 µs per-step delay floor (normal moves keep the 500 µs floor). The calibration is logged: `normal step ... -> fast delay ...`.
+
+`full` mode is unchanged: DOCK always runs. `DRONE_PAD_DRONE_DETECT_ENABLED=false` always runs the propeller closer. Offline test: `venv/bin/python tests/test_drone_detect.py`.
 
 `/api/dock/*` endpoints exist for manual testing/debugging the serial link independent of the pad sequence (see API Reference).
 

@@ -31,6 +31,7 @@ from pad_state_machine import PadStateMachine, PadStatus, EventEntry
 from docking_controller import DockingController, DockingError
 from debug_controller import DebugMotorController
 from estop_monitor import EStopMonitor
+from lift_led import LiftLed
 
 # ---------------------------------------------------------------------------
 # Logging Setup
@@ -83,6 +84,7 @@ class StatusResponse(BaseModel):
     simulation_mode: bool = Field(..., description="Whether running in GPIO simulation mode")
     estop_active: bool = Field(False, description="True while the robot's physical E-stop is pressed — motion commands are refused")
     estop: Optional[dict] = Field(None, description="E-stop monitor details (hub reachability, reason)")
+    lift_led: Optional[dict] = Field(None, description="LED strip: lift up limit, relay state reported by the ESP32, firmware support")
     timestamp: str = Field(..., description="ISO 8601 UTC timestamp of this response")
 
 
@@ -203,6 +205,7 @@ pad: Optional[PadStateMachine] = None
 docking: Optional[DockingController] = None
 debug_motor: Optional[DebugMotorController] = None
 estop_monitor: Optional[EStopMonitor] = None
+lift_led: Optional[LiftLed] = None
 
 logger = logging.getLogger(__name__)
 
@@ -214,7 +217,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application startup and shutdown lifecycle."""
-    global settings, gpio, motor, pad, docking, debug_motor, estop_monitor
+    global settings, gpio, motor, pad, docking, debug_motor, estop_monitor, lift_led
 
     # --- Startup ---
     settings = load_settings()
@@ -260,6 +263,11 @@ async def lifespan(app: FastAPI):
     loop = asyncio.get_running_loop()
     pad = PadStateMachine(gpio, motor, settings, docking=docking, loop=loop)
 
+    # LED strip on the ESP32's relay, lit while the lift's up limit is triggered.
+    if docking is not None and settings.lift_led_enabled:
+        lift_led = LiftLed(gpio, docking)
+        lift_led.start()
+
     # Follow the robot's physical E-stop. Its handlers block (thread joins),
     # so they run on the monitor's own thread, never on the event loop.
     if settings.estop_enabled:
@@ -286,6 +294,12 @@ async def lifespan(app: FastAPI):
 
     if estop_monitor is not None:
         estop_monitor.stop()
+
+    if lift_led is not None:
+        try:
+            await lift_led.stop()
+        except Exception:
+            pass
 
     if pad is not None:
         try:
@@ -444,6 +458,7 @@ async def get_status():
         simulation_mode=gpio.is_simulation,
         estop_active=status.external_estop,
         estop=estop_monitor.status() if estop_monitor is not None else None,
+        lift_led=lift_led.status() if lift_led is not None else None,
         timestamp=_now_iso(),
     )
 

@@ -7,9 +7,13 @@ serial link (CP2102 USB-UART, 115200 8N1). BLE is no longer used.
 
 Line protocol, one '\\n'-terminated line each:
 
-    Pi -> ESP32   DOCK | UNDOCK | PROPCYCLE | RESET | STATUS
+    Pi -> ESP32   DOCK | UNDOCK | PROPCYCLE | RESET | STATUS | LEDON | LEDOFF
     ESP32 -> Pi   STATE:<state>                  on every state change, and once at boot
                   [STATUS] State=<state> ...     reply to STATUS
+                  LED:<ON|OFF>                   reply to LEDON / LEDOFF
+
+The STATUS reply also carries the HC-SR04 drone-on-pad reading,
+Drone_dist=<cm|FAR|ERR>. See read_drone_presence().
                   anything else                  human-readable firmware log
 
 A DOCK/UNDOCK finishes when the firmware reaches a stable resting state
@@ -20,6 +24,12 @@ PROPCYCLE runs only the propeller closer (open, then close) and never moves
 the docking motors M1/M2, so it can end in DOCKED, UNDOCKED or UNKNOWN. It
 counts as success only if a STATUS read afterwards shows the propeller
 closer's close limit switch triggered.
+
+LEDON / LEDOFF switch the LED strip relay. They're independent of the
+docking motors and can be sent at any time. Firmware that supports them ends
+its STATUS reply with an LED=<ON|OFF> token; set_led() refuses to send to
+firmware without it, because older firmware answers "Unknown command", which
+would be mistaken for a rejection of an in-flight DOCK/UNDOCK.
 
 start()/stop() run a persistent auto-reconnect loop as a background asyncio
 task, so the FastAPI app can hold one long-lived DockingController and always
@@ -39,7 +49,7 @@ import asyncio
 import logging
 import os
 import threading
-from typing import Awaitable, Callable, Dict, FrozenSet, List, Optional
+from typing import Awaitable, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from config import DockingConfig, DockStatus, Settings
 
@@ -92,6 +102,23 @@ _CONNECTION_POLL_SECONDS = 5.0
 _BOOT_BANNER = "DOCKING SYSTEM STARTING"
 
 
+def drone_presence(raw: Optional[str], max_cm: float) -> Tuple[Optional[bool], str]:
+    """Interpret a Drone_dist=<cm|FAR|ERR> value. See DockingController.read_drone_presence()."""
+    if raw is None:
+        return None, "firmware reports no ultrasonic reading (reflash it)"
+    if raw == "FAR":
+        return False, "nothing within ultrasonic range"
+    if raw == "ERR":
+        return None, "ultrasonic sensor fault (no echo pulse)"
+    try:
+        cm = float(raw)
+    except ValueError:
+        return None, f"unreadable ultrasonic value {raw!r}"
+    if cm <= max_cm:
+        return True, f"object at {cm:.1f} cm (<= {max_cm:.0f} cm)"
+    return False, f"nearest object at {cm:.1f} cm (> {max_cm:.0f} cm)"
+
+
 class DockingError(Exception):
     """Base class for docking controller errors."""
     pass
@@ -133,6 +160,8 @@ class DockingController:
         self._status_waiters: List[asyncio.Future] = []
         # Limit switch readings from the last STATUS reply, e.g. {"Prop_close": "HIT"}.
         self._last_switches: Dict[str, str] = {}
+        # LED strip relay as last reported by the firmware (None = not known).
+        self._led_on: Optional[bool] = None
 
         # Per-command bookkeeping, only meaningful while _command_lock is held.
         self._command_lock = asyncio.Lock()
@@ -174,6 +203,16 @@ class DockingController:
     def last_switches(self) -> Dict[str, str]:
         """Limit switch readings from the most recent STATUS reply."""
         return dict(self._last_switches)
+
+    @property
+    def led_supported(self) -> bool:
+        """Whether the connected firmware supports LEDON/LEDOFF (its STATUS reply has LED=)."""
+        return self.is_connected and "LED" in self._last_switches
+
+    @property
+    def led_on(self) -> Optional[bool]:
+        """LED strip relay state as last reported by the firmware, or None if not known."""
+        return self._led_on
 
     @property
     def port(self) -> str:
@@ -274,6 +313,7 @@ class DockingController:
             except Exception:
                 pass
             logger.info("Disconnected from dock controller")
+        self._led_on = None
         thread, self._reader_thread = self._reader_thread, None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
@@ -347,6 +387,7 @@ class DockingController:
                 ser.close()
             except Exception:
                 pass
+        self._led_on = None
         self._fail_pending(f"USB serial link to dock controller lost: {reason}")
 
     def _fail_pending(self, reason: str) -> None:
@@ -372,6 +413,8 @@ class DockingController:
             self._last_switches = dict(
                 tok.split("=", 1) for tok in text.split()[2:] if "=" in tok
             )
+            if "LED" in self._last_switches:
+                self._led_on = self._last_switches["LED"] == "ON"
             self._on_state(status, source="status")
             waiters, self._status_waiters = self._status_waiters, []
             for fut in waiters:
@@ -379,10 +422,16 @@ class DockingController:
                     fut.set_result(status)
             return
 
+        if text in ("LED:ON", "LED:OFF"):
+            self._led_on = text == "LED:ON"
+            logger.info("Dock LED strip relay: %s", "ON" if self._led_on else "OFF")
+            return
+
         in_command = self._command_name is not None and not self._command_done.is_set()
 
         if _BOOT_BANNER in text:
             logger.warning("Dock controller rebooted")
+            self._led_on = False  # the firmware switches the relay off at boot
             if in_command:
                 self._command_error = f"dock controller rebooted during {self._command_name}"
                 self._command_done.set()
@@ -456,6 +505,26 @@ class DockingController:
     async def reset(self) -> None:
         """Send RESET — stops all motors and re-derives DOCKED/UNDOCKED/UNKNOWN from the limit switches."""
         await self._write_command("RESET")
+
+    async def set_led(self, on: bool) -> None:
+        """
+        Switch the LED strip relay (LEDON / LEDOFF). Doesn't wait for the
+        firmware's LED:<ON|OFF> reply — watch `led_on` for that.
+        """
+        if not self.led_supported:
+            raise DockingError("dock controller firmware does not support LEDON/LEDOFF — reflash it")
+        await self._write_command("LEDON" if on else "LEDOFF")
+
+    async def read_drone_presence(self, max_cm: float) -> Tuple[Optional[bool], str]:
+        """
+        Ask STATUS for the ultrasonic reading and decide whether a drone is on the pad.
+
+        Returns (True, detail) for a distance <= max_cm, (False, detail) for a
+        larger distance or FAR (nothing in range), and (None, detail) when it
+        can't tell: sensor ERR, or firmware without the sensor.
+        """
+        await self.get_status()
+        return drone_presence(self._last_switches.get("Drone_dist"), max_cm)
 
     async def get_status(self) -> DockStatus:
         """Ask the firmware for its current state (STATUS) and return the reply."""

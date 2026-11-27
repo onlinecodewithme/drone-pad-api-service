@@ -50,6 +50,12 @@ _GPIO_CHIP = 0
 # Below ~50 µs the RP1 pulse engine becomes unreliable.
 _MIN_STEP_DELAY_US = 500
 
+# Floor for step_pulse() with an explicit step_delay_us — the empty-pad fast
+# moves (MotorController.run_until_limit(speed_factor=...)). Still 4x the
+# ~50 µs pulse-reliability limit above; the 500 µs floor stays for every
+# other caller.
+_MIN_FAST_STEP_DELAY_US = 200
+
 # Batch size for run_motor_to_limit(): number of hardware pulses per
 # burst before checking limit switches. At 400 µs/step, 50 steps = 40 ms
 # per batch — responsive enough for limit switch debounce at 50 ms.
@@ -314,7 +320,7 @@ class GPIOManager:
 
     # ----- Step Pulse Generation -----
 
-    def step_pulse(self, motor_id: MotorId) -> None:
+    def step_pulse(self, motor_id: MotorId, step_delay_us: Optional[int] = None) -> None:
         """
         Generate a single step pulse using busy-wait timing.
 
@@ -324,10 +330,16 @@ class GPIOManager:
 
         NOTE: Burns CPU for the duration of the delay. Acceptable for
         short bursts; avoid for long continuous runs.
+
+        `step_delay_us` overrides the motor's configured delay (floored at
+        _MIN_FAST_STEP_DELAY_US); None uses the configured delay.
         """
         pins = self._settings.get_motor_pins(motor_id)
-        config = self._settings.get_motor_config(motor_id)
-        half_us = max(config.step_delay_us // 2, _MIN_STEP_DELAY_US // 2)
+        if step_delay_us is None:
+            config = self._settings.get_motor_config(motor_id)
+            half_us = max(config.step_delay_us // 2, _MIN_STEP_DELAY_US // 2)
+        else:
+            half_us = max(step_delay_us, _MIN_FAST_STEP_DELAY_US) // 2
 
         self._write(pins.step, 1)
         self._sleep_us(half_us)
