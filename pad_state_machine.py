@@ -167,6 +167,9 @@ class PadStateMachine:
         # motion command is refused — unlike a plain ERROR, which open()/close()
         # deliberately self-heal from.
         self._external_estop = False
+        # Counts emergency stops, so a reset can tell one happened while it
+        # was reading the limit switches.
+        self._stop_count = 0
 
         # Event log
         self._event_log: List[EventEntry] = []
@@ -253,10 +256,10 @@ class PadStateMachine:
         active=True:  latch, then run the normal emergency_stop() (motors
                       disabled, sequence cancelled, dock controller RESET).
                       All motion commands are refused until released.
-        active=False: unlatch and reset from ERROR if the limit switches show a
-                      definite OPEN/CLOSED position. Nothing moves. If the pad
-                      was stopped mid-travel it stays in ERROR, from which
-                      open()/close() continue as usual.
+        active=False: unlatch and reset (see reset_from_error): OPEN or
+                      CLOSED if the limit switches show that position, STOPPED
+                      if the pad was stopped between limits. Nothing moves;
+                      open()/close() continue from any of them.
         """
         if active:
             with self._lock:
@@ -282,11 +285,8 @@ class PadStateMachine:
         if not result["success"]:
             with self._lock:
                 if self._state == PadState.ERROR:
-                    self._error_message = (
-                        "Robot E-stop released, but the pad was stopped between limits — "
-                        "send open or close to continue"
-                    )
-            logger.warning("E-stop released; pad not at a limit, staying in ERROR: %s", result["message"])
+                    self._error_message = f"Robot E-stop released, but the reset failed: {result['message']}"
+            logger.warning("E-stop released, but the reset failed: %s", result["message"])
         return result
 
     def get_event_log(self) -> List[EventEntry]:
@@ -331,15 +331,10 @@ class PadStateMachine:
                     ),
                 }
 
-            # CLOSED, OPEN, or ERROR — (re)launch. Docking connectivity is
+            # CLOSED, OPEN, STOPPED or ERROR — (re)launch. Docking connectivity is
             # checked lazily, only if UNDOCK actually needs to be sent
             # (inside _run_docking_command), not up front — an already-open
             # pad shouldn't be blocked by an unrelated docking-link hiccup.
-            self._error_message = None
-            self._cancel_event.clear()
-            self._pause_event.set()
-            self._is_paused = False
-
             if not self._start_sequence(self._open_sequence, "open"):
                 return {
                     "success": False,
@@ -403,11 +398,6 @@ class PadStateMachine:
                     finally:
                         self._lock.acquire()
 
-                self._cancel_event.clear()
-                self._pause_event.set()
-                self._is_paused = False
-                self._error_message = None
-
                 if not self._start_sequence(self._close_sequence, "close-interrupt"):
                     return {
                         "success": False,
@@ -418,14 +408,9 @@ class PadStateMachine:
                     "message": "Open interrupted — close sequence started",
                 }
 
-            # CLOSED, OPEN, or ERROR — (re)launch. Docking connectivity is
+            # CLOSED, OPEN, STOPPED or ERROR — (re)launch. Docking connectivity is
             # checked lazily inside _close_sequence, only if it determines
             # a DOCK is actually needed.
-            self._error_message = None
-            self._cancel_event.clear()
-            self._pause_event.set()
-            self._is_paused = False
-
             if not self._start_sequence(self._close_sequence, "close"):
                 return {
                     "success": False,
@@ -447,7 +432,7 @@ class PadStateMachine:
             self._last_command_time = datetime.now(timezone.utc)
 
             # Only meaningful if a sequence is running
-            if self._state in (PadState.CLOSED, PadState.OPEN):
+            if self._state in (PadState.CLOSED, PadState.OPEN, PadState.STOPPED):
                 return {
                     "success": False,
                     "message": f"No operation in progress (state={self._state.value})",
@@ -485,7 +470,9 @@ class PadStateMachine:
 
     def emergency_stop(self) -> dict:
         """
-        Immediately stop all motors and reset to a safe state.
+        Immediately stop all motors and enter ERROR. Works in every state,
+        including while paused, while waiting on the dock controller, and
+        when already stopped (it just stops again).
         """
         with self._lock:
             self._last_command = "emergency_stop"
@@ -500,6 +487,18 @@ class PadStateMachine:
 
             # Immediately kill motors at hardware level
             self._motor.emergency_stop()
+
+            # ERROR from this moment, not only once the sequence thread has
+            # been joined below: status shows the stop at once, and a reset
+            # that arrives while the stop is still finishing is the later
+            # command and wins.
+            self._stop_count += 1
+            self._state = PadState.ERROR
+            self._active_motor = None
+            if not (self._external_estop and prev_state == PadState.ERROR):
+                # (a repeat stop while the physical E-stop is held keeps its "locked" message)
+                self._error_message = "Emergency stop activated"
+            self._log_event("EMERGENCY_STOP", prev_state.value, PadState.ERROR.value)
 
             # cancel_event only unblocks a motor stepping loop — a sequence
             # thread currently blocked in _run_docking_command() waiting on
@@ -530,59 +529,82 @@ class PadStateMachine:
             finally:
                 self._lock.acquire()
 
-            self._state = PadState.ERROR
-            self._active_motor = None
-            self._error_message = "Emergency stop activated"
-
-            self._log_event("EMERGENCY_STOP", prev_state.value, PadState.ERROR.value)
             logger.warning("EMERGENCY STOP executed from state %s", prev_state.value)
 
             return {"success": True, "message": "Emergency stop executed — all motors disabled"}
 
     def reset_from_error(self) -> dict:
         """
-        Reset the pad from ERROR back to a safe idle state.
+        Reset the pad to an idle state. Never moves anything. Works at any time:
 
-        The target state is decided by reading all four limit switches
-        directly, never by remembering what state we were in before the
-        error — that's exactly the kind of stale bookkeeping an abort/error
-        can leave behind, and trusting it can desync software state from
-        physical reality. If the switches don't clearly agree on OPEN or
-        CLOSED, this refuses to guess — the pad's real position must be
-        physically verified and, if needed, jogged to a known limit via
-        the debug motor endpoints before it can be reset.
+          - after a stop or fault (ERROR): the new state is read from the four
+            limit switches, never remembered — OPEN or CLOSED if they show that
+            position, otherwise STOPPED (between limits). open()/close()
+            continue from any of the three.
+          - already idle: the state is re-read from the switches the same way
+            (so it also corrects a state left stale by a debug jog).
+          - while a sequence is running: nothing to reset, nothing is changed.
 
-        Only allowed when no sequence is running.
+        Refused only while the robot's physical E-stop is held (it resets by
+        itself on release), or if a stopped sequence thread has still not
+        exited after a few seconds.
         """
         with self._lock:
             refusal = self._estop_refusal("reset")
             if refusal:
                 return refusal
-            if self._state != PadState.ERROR:
-                return {
-                    "success": False,
-                    "message": f"Not in error state (current: {self._state.value})",
-                }
 
             thread = self._sequence_thread
             if thread and thread.is_alive():
+                if self._state != PadState.ERROR:
+                    return {
+                        "success": True,
+                        "message": f"Nothing to reset — {self._state.value} in progress",
+                    }
+                # Stopped, but its thread is still unwinding (a reset sent
+                # right behind an emergency stop). Give it a moment.
+                self._lock.release()
+                try:
+                    thread.join(timeout=5.0)
+                finally:
+                    self._lock.acquire()
+                refusal = self._estop_refusal("reset")
+                if refusal:
+                    return refusal
+                # A newer thread means a command got in while we waited.
+                if thread.is_alive() or self._sequence_thread is not thread:
+                    return {
+                        "success": False,
+                        "message": "The stopped sequence has not finished shutting down yet — try again in a moment",
+                    }
+
+            # Read the switches without holding the lock (it takes up to 2 s),
+            # so an emergency stop is never kept waiting behind a reset.
+            stops_before = self._stop_count
+            self._lock.release()
+            try:
+                target_state = self._infer_physical_state()
+            finally:
+                self._lock.acquire()
+            refusal = self._estop_refusal("reset")
+            if refusal:
+                return refusal
+            if self._stop_count != stops_before:
                 return {
                     "success": False,
-                    "message": "A sequence thread is still running",
+                    "message": "An emergency stop arrived during the reset — reset again when ready",
+                }
+            thread = self._sequence_thread
+            if thread and thread.is_alive():
+                return {
+                    "success": True,
+                    "message": f"Nothing to reset — {self._state.value} in progress",
                 }
 
-            target_state = self._infer_physical_state()
+            old_state = self._state
             if target_state is None:
-                readings = self._describe_limit_switches()
-                return {
-                    "success": False,
-                    "message": (
-                        f"Cannot safely determine pad position from limit switches ({readings}). "
-                        "Verify the pad's physical position, then use the debug motor "
-                        "endpoints (POST /api/debug/motor/{motor_id}/jog) to jog it to "
-                        "a known limit before resetting."
-                    ),
-                }
+                target_state = PadState.STOPPED
+                logger.info("Reset: pad is between limits (%s)", self._describe_limit_switches())
 
             self._state = target_state
             self._error_message = None
@@ -591,8 +613,13 @@ class PadStateMachine:
             self._pause_event.set()
             self._is_paused = False
 
-            self._log_event("RESET", PadState.ERROR.value, target_state.value)
-            logger.info("Pad reset from ERROR to %s (verified via limit switches)", target_state.value)
+            self._log_event("RESET", old_state.value, target_state.value)
+            logger.info("Pad reset from %s to %s (read from limit switches)", old_state.value, target_state.value)
+            if target_state == PadState.STOPPED:
+                return {
+                    "success": True,
+                    "message": "Pad reset — stopped between limits, send open or close to continue",
+                }
             return {"success": True, "message": f"Pad reset to {target_state.value} state"}
 
     # ----- Private: Sequence orchestration -----
@@ -616,6 +643,13 @@ class PadStateMachine:
                 name, old.name,
             )
             return False
+
+        # Only now: clearing the cancel flag under a thread that is still
+        # unwinding from a stop would let it carry on moving.
+        self._error_message = None
+        self._cancel_event.clear()
+        self._pause_event.set()
+        self._is_paused = False
 
         self._sequence_thread = threading.Thread(
             target=target,
@@ -832,15 +866,24 @@ class PadStateMachine:
         treat that as "unknown" and refuse to guess, never fall back to a
         default.
         """
-        is_open = self._gpio.confirmed(self._gpio.is_open_limit_triggered)
-        is_lifted = self._gpio.confirmed(self._gpio.is_lift_upper_triggered)
-        is_slide_closed = self._gpio.confirmed(self._gpio.is_close_limit_triggered)
-        is_lowered = self._gpio.confirmed(self._gpio.is_lift_lower_triggered)
-
-        if is_open and is_lifted:
-            return PadState.OPEN
-        if is_slide_closed and is_lowered:
-            return PadState.CLOSED
+        # Same rule as GPIOManager.confirmed() — 3 consecutive agreeing reads
+        # within 2 s — but for both switch pairs at once, so a pad that is
+        # between limits is recognised in 2 s rather than 4 x 2 s.
+        pairs = (
+            (PadState.OPEN, self._gpio.is_open_limit_triggered, self._gpio.is_lift_upper_triggered),
+            (PadState.CLOSED, self._gpio.is_close_limit_triggered, self._gpio.is_lift_lower_triggered),
+        )
+        consecutive = {PadState.OPEN: 0, PadState.CLOSED: 0}
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            for state, first, second in pairs:
+                if first() and second():
+                    consecutive[state] += 1
+                    if consecutive[state] >= 3:
+                        return state
+                else:
+                    consecutive[state] = 0
+            time.sleep(0.15)
         return None
 
     def _infer_physical_state_patient(self, timeout_s: float = 5.0) -> Optional[PadState]:
@@ -908,6 +951,11 @@ class PadStateMachine:
     def _transition(self, new_state: PadState, motor: Optional[MotorId]) -> None:
         """Thread-safe state transition with logging."""
         with self._lock:
+            # A stopped sequence must not move on to its next stage, nor
+            # overwrite the ERROR the stop set. Checked under the lock, which
+            # emergency_stop() holds while it sets the flag.
+            if self._cancel_event.is_set():
+                raise MotorCancelledError(f"cancelled before {new_state.value}")
             old_state = self._state
             self._state = new_state
             self._active_motor = motor
@@ -919,10 +967,13 @@ class PadStateMachine:
         """Transition to ERROR state."""
         with self._lock:
             old_state = self._state
-            self._state = PadState.ERROR
-            self._active_motor = None
-            self._error_message = message
-            self._log_event("ERROR", old_state.value, PadState.ERROR.value)
+            # A sequence unwinding from an emergency stop keeps the stop's own
+            # message rather than replacing it with "... was cancelled".
+            if not (self._cancel_event.is_set() and old_state == PadState.ERROR):
+                self._state = PadState.ERROR
+                self._active_motor = None
+                self._error_message = message
+                self._log_event("ERROR", old_state.value, PadState.ERROR.value)
         # Ensure all motors are disabled
         self._motor.emergency_stop()
         logger.error("Pad entered ERROR state: %s", message)
@@ -954,7 +1005,8 @@ class PadStateMachine:
             # _DOCKING_CONNECT_WAIT_S.
             deadline = time.monotonic() + _DOCKING_CONNECT_WAIT_S
             while time.monotonic() < deadline and not self._docking.is_connected:
-                time.sleep(0.5)
+                if self._cancel_event.wait(0.5):
+                    return False, "cancelled (emergency stop)"
             if not self._docking.is_connected:
                 return False, "docking system USB serial link is not connected"
         return True, "ok"
@@ -978,14 +1030,19 @@ class PadStateMachine:
             return False, reason
 
         timeout = self._settings.docking_config.command_timeout_seconds + _DOCKING_BRIDGE_TIMEOUT_BUFFER_S
-        future = asyncio.run_coroutine_threadsafe(coro_fn(), self._loop)
         # Tracked so emergency_stop() can cancel this specific in-flight call
         # rather than just setting cancel_event, which this blocking wait
         # never checks — without this, an emergency-stop mid-DOCK/UNDOCK
         # left the coroutine running for its own full timeout regardless,
         # and the next command would queue up behind DockingController's
         # command lock rather than actually being free to run.
+        # Checked and scheduled under the lock emergency_stop() holds while it
+        # sets the flag and reads _docking_future, so a stop either prevents
+        # the command from being sent or finds the future to cancel.
         with self._lock:
+            if self._cancel_event.is_set():
+                return False, f"{label} cancelled (emergency stop)"
+            future = asyncio.run_coroutine_threadsafe(coro_fn(), self._loop)
             self._docking_future = future
         try:
             status = future.result(timeout=timeout)
@@ -1047,9 +1104,11 @@ class PadStateMachine:
 
     def _reset_docking_best_effort(self) -> None:
         """Send RESET to the docking system during emergency_stop(). Never raises."""
-        ok, reason = self._docking_precheck()
-        if not ok:
-            logger.warning("Emergency stop: skipping docking RESET — %s", reason)
+        # No _docking_precheck() here: its wait for the link to come back
+        # (up to _DOCKING_CONNECT_WAIT_S) would hold the stop, and with it the
+        # reset that follows, for that long.
+        if self._docking is None or self._loop is None or not self._docking.is_connected:
+            logger.warning("Emergency stop: skipping docking RESET — dock controller not connected")
             return
         try:
             future = asyncio.run_coroutine_threadsafe(self._docking.reset(), self._loop)

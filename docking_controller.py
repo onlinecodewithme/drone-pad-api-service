@@ -505,6 +505,12 @@ class DockingController:
     async def reset(self) -> None:
         """Send RESET — stops all motors and re-derives DOCKED/UNDOCKED/UNKNOWN from the limit switches."""
         await self._write_command("RESET")
+        # RESET leaves the firmware in a resting state that needn't be one the
+        # command in flight is waiting for (e.g. UNKNOWN during a DOCK), which
+        # would keep it, and is_busy, hanging until its full timeout.
+        if self._command_name is not None and not self._command_done.is_set():
+            self._command_error = f"{self._command_name} aborted by RESET"
+            self._command_done.set()
 
     async def set_led(self, on: bool) -> None:
         """

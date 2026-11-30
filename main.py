@@ -553,9 +553,10 @@ async def emergency_stop():
     """
     Immediately stop all motors and enter ERROR state.
 
-    All motor drivers are disabled at the hardware level. The pad
-    must be reset (POST /api/reset) before normal commands will
-    be accepted again. Also cancels any in-progress debug axis jog.
+    Works in every state. All motor drivers are disabled at the hardware
+    level, the running sequence and any debug axis jog are cancelled, and
+    RESET is sent to the dock controller. Follow with POST /api/reset (or
+    just send open/close, which continue from ERROR by themselves).
 
     The robot's physical E-stop button does the same thing automatically
     and additionally locks every motion command until it is released —
@@ -570,10 +571,15 @@ async def emergency_stop():
 @app.post("/api/reset", response_model=CommandResponse, tags=["safety"])
 async def reset_pad():
     """
-    Reset the pad from ERROR state back to CLOSED.
+    Reset the pad to an idle state. Never moves anything, works at any time.
 
-    Only available when the pad is in ERROR state and no sequence
-    thread is running.
+    The new state is read from the limit switches: OPEN or CLOSED if they
+    show that position, otherwise STOPPED (stopped between limits). Open and
+    close continue from any of the three. While a sequence is running there
+    is nothing to reset and nothing is changed.
+
+    Refused only while the robot's physical E-stop is held — that one
+    resets by itself when the button is released.
     """
     result = await _run_blocking(pad.reset_from_error)
     return _command_response(result)
@@ -840,10 +846,10 @@ async def jog_motor(motor_id: MotorId, req: DebugJogRequest):
         return DebugCommandResponse(success=False, message=ESTOP_ACTIVE_MESSAGE, timestamp=_now_iso())
 
     pad_state = pad.get_status().state
-    if pad_state not in (PadState.CLOSED, PadState.OPEN, PadState.ERROR):
+    if pad_state not in (PadState.CLOSED, PadState.OPEN, PadState.STOPPED, PadState.ERROR):
         return DebugCommandResponse(
             success=False,
-            message=f"Pad must be idle or in ERROR to jog a debug axis (current state: {pad_state.value})",
+            message=f"Pad must be idle, STOPPED or in ERROR to jog a debug axis (current state: {pad_state.value})",
             timestamp=_now_iso(),
         )
 

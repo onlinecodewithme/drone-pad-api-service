@@ -31,6 +31,7 @@ class PadState(str, Enum):
     DOCKING = "DOCKING"      # Close requested; waiting for the dock controller's DOCK to complete before moving
     CLOSING_LIFT = "CLOSING_LIFT"
     CLOSING_SLIDE = "CLOSING_SLIDE"
+    STOPPED = "STOPPED"      # Idle between limits after a stop + reset; open/close continue from here
     ERROR = "ERROR"
 
 

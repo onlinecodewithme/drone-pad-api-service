@@ -194,9 +194,26 @@ The pad follows the robot's physical E-stop button (Pi GPIO 21, owned by
   cancelled, debug jog stopped, `RESET` sent to the dock controller) and every
   motion command is refused with "Robot E-stop is active" until release. Unlike
   a plain ERROR, `open`/`close` do not self-heal past it.
-- **Released:** the pad resets to OPEN/CLOSED if the limit switches show a
-  definite position; otherwise it stays in ERROR and the next `open`/`close`
-  continues. Nothing moves on release.
+- **Released:** the pad resets by itself, exactly like `POST /api/reset`: to
+  OPEN/CLOSED if the limit switches show that position, otherwise to `STOPPED`
+  (stopped between limits). The next `open`/`close` continues from there.
+  Nothing moves on release.
+
+### Emergency stop and reset, at any time
+
+`POST /api/emergency-stop` is accepted in every state: moving, paused, waiting
+for the dock link, a dock command in flight, a debug jog, already stopped. It
+disables both drivers, cancels the sequence, sends `RESET` to the dock
+controller and leaves the pad in `ERROR`.
+
+`POST /api/reset` is accepted at any time and never moves anything. It reads
+the limit switches and sets `OPEN`, `CLOSED`, or `STOPPED` when the pad is
+between limits (about 2 s in that case). `open` and `close` continue from all
+three. While a sequence is running it changes nothing. It is refused only
+while the physical E-stop is held, which resets by itself on release.
+
+`STOPPED` is an idle state: nothing is moving, the position is between the
+limit switches, and both `open` and `close` are valid next commands.
 
 `GET /api/status` reports `estop_active` and an `estop` object (hub
 reachability, reason). Settings: `DRONE_PAD_ESTOP_ENABLED`, `DRONE_PAD_ESTOP_URL`,
@@ -269,7 +286,7 @@ Interactive API docs available at: `http://<raspberry-pi-ip>:8000/docs`
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/api/emergency-stop` | Stop both pad motors immediately + best-effort RESET to the docking system |
-| `POST` | `/api/reset` | Manually set state from ERROR to a limit-switch-verified OPEN/CLOSED, without moving motors |
+| `POST` | `/api/reset` | Reset to idle at any time without moving motors: OPEN/CLOSED read from the limit switches, or STOPPED between limits |
 
 ### Docking (USB serial) — manual/testing
 
@@ -288,7 +305,7 @@ Interactive API docs available at: `http://<raspberry-pi-ip>:8000/docs`
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/api/debug/limits` | Raw debounced limit-switch states, no motor movement |
-| `POST` | `/api/debug/motor/{motor_id}/jog` | Jog `OPENING` or `LIFT` toward one limit switch (`{"direction": "FORWARD"\|"REVERSE"}`). Works from CLOSED/OPEN/ERROR. |
+| `POST` | `/api/debug/motor/{motor_id}/jog` | Jog `OPENING` or `LIFT` toward one limit switch (`{"direction": "FORWARD"\|"REVERSE"}`). Works from CLOSED/OPEN/STOPPED/ERROR. |
 | `POST` | `/api/debug/motor/stop` | Cancel the current jog |
 | `GET` | `/api/debug/motor/status` | Current/last jog result |
 
