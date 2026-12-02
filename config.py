@@ -119,6 +119,12 @@ class MotorConfig:
     step_delay_us: int          # Microseconds between step pulses
     timeout_seconds: float      # Max time before watchdog kills the operation
     enable_active_low: bool     # True = pull LOW to enable the driver
+    # True: STEP pulses come from a real-time helper process (step_pulser.py)
+    # instead of a loop inside the service. See docs/slide-motor-vibration.md.
+    use_pulser: bool = False
+    # Shortest step period a speed-up (empty_pad_speed_factor) may reach.
+    # 0 = no limit beyond the floors in gpio_manager.py.
+    min_step_delay_us: int = 0
 
 
 @dataclass(frozen=True)
@@ -184,9 +190,15 @@ class Settings:
     # --- Motor Parameters ---
     opening_motor_config: MotorConfig = field(
         default_factory=lambda: MotorConfig(
-            step_delay_us=750,        # 750μs/step — was 500 (the enforced floor)
+            # 400 µs/step = 2500 pulses/s = 188 RPM at the driver's 1/4
+            # microstep. Fastest speed verified smooth with the pulser (motor
+            # unloaded, 2026-12-02); above it the pulses stop being even.
+            # Was 750. See docs/slide-motor-vibration.md.
+            step_delay_us=400,
             timeout_seconds=60.0,     # 60s max for full slide travel
             enable_active_low=True,
+            use_pulser=True,
+            min_step_delay_us=400,    # no empty-pad speed-up beyond the verified speed
         )
     )
     lift_motor_config: MotorConfig = field(
@@ -239,6 +251,9 @@ class Settings:
     # empty pad. A drone on the pad, or no reading, keeps the configured
     # speed. 1.0 disables the speed-up.
     empty_pad_speed_factor: float = 1.5
+
+    # CPU core the step pulser helper is pinned to (see step_pulser.py).
+    step_pulser_core: int = 3
 
     dock_mode_file: str = field(
         default_factory=lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), "dock_mode.json")
@@ -392,14 +407,18 @@ def load_settings() -> Settings:
             lift_lower=_env_int("DRONE_PAD_LIFT_LOWER_PIN", 3),
         ),
         opening_motor_config=MotorConfig(
-            step_delay_us=_env_int("DRONE_PAD_OPENING_STEP_DELAY_US", 750),
+            step_delay_us=_env_int("DRONE_PAD_OPENING_STEP_DELAY_US", 400),
             timeout_seconds=_env_float("DRONE_PAD_OPENING_TIMEOUT_S", 160.0),
             enable_active_low=_env_bool("DRONE_PAD_OPENING_ENABLE_ACTIVE_LOW", True),
+            use_pulser=_env_bool("DRONE_PAD_OPENING_PULSER", True),
+            min_step_delay_us=_env_int("DRONE_PAD_OPENING_MIN_STEP_DELAY_US", 400),
         ),
         lift_motor_config=MotorConfig(
             step_delay_us=_env_int("DRONE_PAD_LIFT_STEP_DELAY_US", 550),
             timeout_seconds=_env_float("DRONE_PAD_LIFT_TIMEOUT_S", 30.0),
             enable_active_low=_env_bool("DRONE_PAD_LIFT_ENABLE_ACTIVE_LOW", True),
+            use_pulser=_env_bool("DRONE_PAD_LIFT_PULSER", False),
+            min_step_delay_us=_env_int("DRONE_PAD_LIFT_MIN_STEP_DELAY_US", 0),
         ),
         switch_config=SwitchConfig(
             debounce_ms=_env_int("DRONE_PAD_SWITCH_DEBOUNCE_MS", 50),
@@ -420,6 +439,7 @@ def load_settings() -> Settings:
         drone_detect_enabled=_env_bool("DRONE_PAD_DRONE_DETECT_ENABLED", True),
         drone_detect_max_cm=_env_float("DRONE_PAD_DRONE_DETECT_MAX_CM", 30.0),
         empty_pad_speed_factor=max(1.0, _env_float("DRONE_PAD_EMPTY_PAD_SPEED_FACTOR", 1.5)),
+        step_pulser_core=_env_int("DRONE_PAD_STEP_PULSER_CORE", 3),
     )
     settings.dock_mode_file = os.environ.get("DRONE_PAD_DOCK_MODE_FILE", settings.dock_mode_file)
 

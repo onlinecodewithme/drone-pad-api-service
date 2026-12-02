@@ -101,7 +101,7 @@ In `propeller_only` mode, close checks it first:
 | farther, or `FAR` | lift down → slide close (no propeller closer) |
 | `ERR`, no reading (old firmware), link down | PROPCYCLE anyway — a reading that can't tell never skips it |
 
-**Empty-pad speed-up.** Each open and close also reads the sensor once at the start. A confident "no drone" reading (beyond the threshold, or `FAR`) runs the slide and lift at `DRONE_PAD_EMPTY_PAD_SPEED_FACTOR`× speed (default 1.5; set 1.0 to turn it off). 2.0 was tried on 2026-11-25: the lift handled it, but the slide motor slipped steps (30–70% more pulses for the same travel). A drone on the pad, `ERR`, or a link that's down keeps the normal speed. A fast move runs its first 50 steps at the normal delay and measures the real step period, including Python and GPIO overhead (about 90 µs per step). It then picks the delay that makes the real rate exactly N× normal, and ramps up to it over 500 steps so the motor doesn't stall from a cold start. Fast moves have a 200 µs per-step delay floor (normal moves keep the 500 µs floor). The calibration is logged: `normal step ... -> fast delay ...`.
+**Empty-pad speed-up.** Each open and close also reads the sensor once at the start. A confident "no drone" reading (beyond the threshold, or `FAR`) runs the slide and lift at `DRONE_PAD_EMPTY_PAD_SPEED_FACTOR`× speed (default 1.5; set 1.0 to turn it off). 2.0 was tried on 2026-11-25: the lift handled it, but the slide motor slipped steps (30–70% more pulses for the same travel). A drone on the pad, `ERR`, or a link that's down keeps the normal speed. Every slide and lift move soft-starts: it begins at 1/3 of its speed and accelerates to it over 400 steps, and does so again after a pause. A fast move then runs 50 steps at the normal delay and measures the real step period, including Python and GPIO overhead (about 90 µs per step). It then picks the delay that makes the real rate exactly N× normal, and ramps up to it over 500 steps so the motor doesn't stall from a cold start. Fast moves have a 200 µs per-step delay floor (normal moves keep the 500 µs floor). The calibration is logged: `normal step ... -> fast delay ...`.
 
 `full` mode is unchanged: DOCK always runs. `DRONE_PAD_DRONE_DETECT_ENABLED=false` always runs the propeller closer. Offline test: `venv/bin/python tests/test_drone_detect.py`.
 
@@ -368,7 +368,8 @@ Key parameters:
 |---|---|---|
 | `DRONE_PAD_PORT` | `8000` | API server port |
 | `DRONE_PAD_SIMULATION` | `false` | Run without GPIO hardware |
-| `DRONE_PAD_OPENING_STEP_DELAY_US` | `750` | NEMA 23 step delay (μs) |
+| `DRONE_PAD_OPENING_STEP_DELAY_US` | `400` | NEMA 23 step delay (μs). 400 = 2500 pulses/s = 188 RPM at 1/4 microstep, the fastest speed verified smooth |
+| `DRONE_PAD_OPENING_PULSER` | `true` | Slide STEP pulses come from the real-time helper process (`step_pulser.py`). See [docs/slide-motor-vibration.md](docs/slide-motor-vibration.md) |
 | `DRONE_PAD_LIFT_STEP_DELAY_US` | `550` | NEMA 17 step delay (μs) |
 | `DRONE_PAD_OPENING_TIMEOUT_S` | `160.0` | NEMA 23 operation timeout |
 | `DRONE_PAD_LIFT_TIMEOUT_S` | `30.0` | NEMA 17 operation timeout |
@@ -379,6 +380,12 @@ Key parameters:
 | `DRONE_PAD_DOCK_BAUD` | `115200` | Dock controller baud rate |
 | `DRONE_PAD_DOCK_CONNECT_TIMEOUT_S` | `10.0` | How long connect keeps asking `STATUS` before giving up (covers the firmware's ~3 s boot delay) |
 | `DRONE_PAD_DOCK_COMMAND_TIMEOUT_S` | `120.0` | Max wait for DOCK/UNDOCK to complete (a full DOCK cycle has been observed taking ~60-90s on real hardware) |
+
+### Step pulses for the slide motor
+
+The slide's STEP pulses are made by a separate real-time helper process (`step_pulser.py`), not by a loop inside the service. A loop inside the service is paused several times a second for milliseconds on this Pi, which made the motor shake. The background, the measurements, the remaining settings and the diagnostic script (`tools/slide_motor_diag.py`) are in [docs/slide-motor-vibration.md](docs/slide-motor-vibration.md).
+
+The helper needs root for real-time priority (the systemd unit runs as root). The lift motor still steps inside the service.
 
 ## Wiring Diagram
 

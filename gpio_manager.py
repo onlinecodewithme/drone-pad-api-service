@@ -30,6 +30,8 @@ from config import (
     MotorId, Direction,
 )
 
+from step_pulser import StepPulser
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -166,6 +168,9 @@ class GPIOManager:
         self._switch_lock = threading.Lock()
 
         self._claimed_pins: list[int] = []
+        # Motors whose STEP pin is driven by a real-time helper process
+        # (MotorConfig.use_pulser) instead of step_pulse() in this process.
+        self._pulsers: Dict[MotorId, StepPulser] = {}
 
         if settings.simulation_mode or not _HAS_LGPIO:
             if not _HAS_LGPIO and not settings.simulation_mode:
@@ -210,8 +215,22 @@ class GPIOManager:
                 self._sim.claim_output(pins.direction, 0)
                 self._sim.claim_output(pins.enable, disable_level)
             else:
-                lgpio.gpio_claim_output(self._handle, pins.step, 0)
-                self._claimed_pins.append(pins.step)
+                pulser = None
+                if config.use_pulser:
+                    # The helper claims the STEP line itself, so it must
+                    # not be claimed here.
+                    pulser = StepPulser(pins.step, self._settings.step_pulser_core, motor_id.value)
+                    if pulser.start():
+                        self._pulsers[motor_id] = pulser
+                    else:
+                        pulser = None
+                        logger.error(
+                            "Motor %s: step pulser unavailable — falling back to in-process "
+                            "stepping (slower, and rough when the Pi is busy)", motor_id.value,
+                        )
+                if pulser is None:
+                    lgpio.gpio_claim_output(self._handle, pins.step, 0)
+                    self._claimed_pins.append(pins.step)
                 lgpio.gpio_claim_output(self._handle, pins.direction, 0)
                 self._claimed_pins.append(pins.direction)
                 lgpio.gpio_claim_output(self._handle, pins.enable, disable_level)
@@ -269,6 +288,13 @@ class GPIOManager:
             except Exception:
                 pass
 
+        for pulser in self._pulsers.values():
+            try:
+                pulser.close()
+            except Exception:
+                pass
+        self._pulsers.clear()
+
         if self._simulation:
             self._sim.close()
         else:
@@ -319,6 +345,10 @@ class GPIOManager:
         logger.debug("Motor %s direction set to %s", motor_id.value, direction.name)
 
     # ----- Step Pulse Generation -----
+
+    def pulser(self, motor_id: MotorId) -> Optional[StepPulser]:
+        """The motor's real-time step pulser, or None if it steps in-process."""
+        return self._pulsers.get(motor_id)
 
     def step_pulse(self, motor_id: MotorId, step_delay_us: Optional[int] = None) -> None:
         """
@@ -614,6 +644,11 @@ class GPIOManager:
 
     def disable_all_motors(self) -> None:
         """Emergency: disable all motor drivers immediately."""
+        for pulser in self._pulsers.values():
+            try:
+                pulser.halt()
+            except Exception:
+                pass
         for motor_id in MotorId:
             try:
                 self.disable_motor(motor_id)

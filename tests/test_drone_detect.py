@@ -213,12 +213,12 @@ seen = open_and_watch()
 check(seen[-1] == PadState.OPEN and all(f == 1.0 for _, f in speeds), f"opens at normal speed (got {speeds})")
 check(time.monotonic() - t0 < 10, "without waiting for the link to come back")
 
-print("Fast-move step timing (ramp from the configured delay):")
+print("Fast-move step timing (soft start, then ramp from the configured delay):")
 delays = []
 _real_pulse = gpio.step_pulse
 gpio.step_pulse = lambda motor_id, step_delay_us=None: delays.append(step_delay_us)
 from config import Direction, MotorId
-from motor_controller import _FAST_CAL_STEPS, _FAST_RAMP_STEPS
+from motor_controller import _FAST_CAL_STEPS, _FAST_RAMP_STEPS, _START_RAMP_STEPS, _START_SLOWDOWN
 count = {"n": 0}
 def stop_after(n):
     def check_fn():
@@ -226,16 +226,39 @@ def stop_after(n):
         return count["n"] > n
     return check_fn
 gpio.sim_trigger_switch(sw.lift_upper, False)
-_real_run(motor_id=MotorId.LIFT, direction=Direction.FORWARD, limit_check=stop_after(_FAST_CAL_STEPS + _FAST_RAMP_STEPS + 300 + 3),
+_real_run(motor_id=MotorId.LIFT, direction=Direction.FORWARD, limit_check=stop_after(_START_RAMP_STEPS + _FAST_CAL_STEPS + _FAST_RAMP_STEPS + 300 + 3),
           cancel_event=threading.Event(), pause_event=pad._pause_event, speed_factor=2.0)
 base = settings.lift_motor_config.step_delay_us
-top = _FAST_CAL_STEPS + _FAST_RAMP_STEPS
-check(all(d == base for d in delays[:_FAST_CAL_STEPS + 1]),
+cal = _START_RAMP_STEPS
+top = cal + _FAST_CAL_STEPS + _FAST_RAMP_STEPS
+check(delays[0] == int(base * _START_SLOWDOWN), f"starts {_START_SLOWDOWN:g}x slower (got {delays[0]} µs)")
+check(all(d in (None, base) for d in delays[cal:cal + _FAST_CAL_STEPS + 1]),
       f"calibration steps at the configured {base} µs")
+delays = [base if d is None else d for d in delays]
 # The stubbed pulse has ~no overhead, so the calibrated fast delay is ~base/2.
 check(abs(delays[top] - base / 2) <= 5 and delays[-1] == delays[top],
       f"~{base // 2} µs from step {top} on (got {delays[top]}, {delays[-1]})")
 check(all(a >= b for a, b in zip(delays, delays[1:])), "delay only ever decreases")
+
+print("Normal-speed move soft-starts, and again after a pause:")
+delays.clear()
+count["n"] = 0
+pause = threading.Event(); pause.set()
+def pausing_check():
+    count["n"] += 1
+    if count["n"] == _START_RAMP_STEPS + 100:
+        pause.clear()
+        threading.Timer(0.05, pause.set).start()
+    return count["n"] > 2 * _START_RAMP_STEPS + 200
+_real_run(motor_id=MotorId.LIFT, direction=Direction.FORWARD, limit_check=pausing_check,
+          cancel_event=threading.Event(), pause_event=pause)
+slow = int(base * _START_SLOWDOWN)
+check(delays[0] == slow and delays[_START_RAMP_STEPS] is None,
+      f"{slow} µs at step 0, configured delay from step {_START_RAMP_STEPS}")
+check(all(a >= b for a, b in zip(delays[:_START_RAMP_STEPS], delays[1:_START_RAMP_STEPS])), "speeding up in between")
+resumed = delays.index(slow, _START_RAMP_STEPS) if slow in delays[_START_RAMP_STEPS:] else -1
+check(resumed > 0 and delays[resumed - 1] is None and delays[resumed + _START_RAMP_STEPS] is None,
+      "slow again right after the pause, then back to the configured delay")
 gpio.step_pulse = _real_pulse
 
 gpio.cleanup()
