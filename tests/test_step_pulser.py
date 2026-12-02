@@ -71,7 +71,9 @@ gpio.confirmed = lambda fn, **kw: False      # skip the 2 s "already there?" wai
 motor = MotorController(gpio, settings)
 
 slide = settings.opening_motor_config
-check(slide.use_pulser and not settings.lift_motor_config.use_pulser, "slide uses the pulser, lift does not")
+lift = settings.lift_motor_config
+check(slide.use_pulser and lift.use_pulser, "slide and lift both use the pulser")
+check(lift.step_delay_us == 550 and lift.min_step_delay_us == 400, "lift runs at 550 us/step, sped up to 400 at most")
 check(slide.step_delay_us == 400 and slide.min_step_delay_us == 400, "slide runs at 400 us/step, with no speed-up below it")
 check(gpio.pulser(MotorId.OPENING) is None, "simulation starts no helper process")
 
@@ -101,6 +103,19 @@ p = FakePulser()
 t0 = time.monotonic()
 run(p, lambda: time.monotonic() - t0 > 0.05, speed=1.5)
 check(abs(p.runs[0][0] - 2500) < 1, f"1.5x asked, still 2500 pulses/s (got {p.runs[0][0]:.0f})")
+
+print("lift")
+p = FakePulser()
+t0 = time.monotonic()
+gpio._pulsers = {MotorId.LIFT: p}
+pause = threading.Event(); pause.set()
+motor.run_until_limit(MotorId.LIFT, Direction.FORWARD, lambda: time.monotonic() - t0 > 0.05, threading.Event(), pause)
+check(abs(p.runs[0][0] - 1e6 / 550) < 1, f"normal speed is 1818 pulses/s (got {p.runs[0][0]:.0f})")
+p = FakePulser()
+t0 = time.monotonic()
+gpio._pulsers = {MotorId.LIFT: p}
+motor.run_until_limit(MotorId.LIFT, Direction.FORWARD, lambda: time.monotonic() - t0 > 0.05, threading.Event(), pause, speed_factor=1.5)
+check(abs(p.runs[0][0] - 2500) < 1, f"1.5x asked, capped at 2500 pulses/s (got {p.runs[0][0]:.0f})")
 
 print("cancel")
 p = FakePulser()
@@ -158,7 +173,7 @@ real = gpio.step_pulse
 gpio.step_pulse = lambda motor_id, step_delay_us=None: pulses.append(step_delay_us)
 run(None, lambda: len(pulses) >= 50, motor_id=MotorId.LIFT)
 gpio.step_pulse = real
-check(len(pulses) == 50, "lift still steps in-process")
+check(len(pulses) == 50, "without a helper the lift steps in-process (the fallback)")
 
 print("emergency stop halts the pulser")
 p = FakePulser()

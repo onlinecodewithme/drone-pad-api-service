@@ -369,6 +369,7 @@ Key parameters:
 | `DRONE_PAD_PORT` | `8000` | API server port |
 | `DRONE_PAD_SIMULATION` | `false` | Run without GPIO hardware |
 | `DRONE_PAD_OPENING_STEP_DELAY_US` | `400` | NEMA 23 step delay (μs). 400 = 2500 pulses/s = 188 RPM at 1/4 microstep, the fastest speed verified smooth |
+| `DRONE_PAD_LIFT_PULSER` | `true` | Same for the lift |
 | `DRONE_PAD_OPENING_PULSER` | `true` | Slide STEP pulses come from the real-time helper process (`step_pulser.py`). See [docs/slide-motor-vibration.md](docs/slide-motor-vibration.md) |
 | `DRONE_PAD_LIFT_STEP_DELAY_US` | `550` | NEMA 17 step delay (μs) |
 | `DRONE_PAD_OPENING_TIMEOUT_S` | `160.0` | NEMA 23 operation timeout |
@@ -381,11 +382,11 @@ Key parameters:
 | `DRONE_PAD_DOCK_CONNECT_TIMEOUT_S` | `10.0` | How long connect keeps asking `STATUS` before giving up (covers the firmware's ~3 s boot delay) |
 | `DRONE_PAD_DOCK_COMMAND_TIMEOUT_S` | `120.0` | Max wait for DOCK/UNDOCK to complete (a full DOCK cycle has been observed taking ~60-90s on real hardware) |
 
-### Step pulses for the slide motor
+### Step pulses for the motors
 
-The slide's STEP pulses are made by a separate real-time helper process (`step_pulser.py`), not by a loop inside the service. A loop inside the service is paused several times a second for milliseconds on this Pi, which made the motor shake. The background, the measurements, the remaining settings and the diagnostic script (`tools/slide_motor_diag.py`) are in [docs/slide-motor-vibration.md](docs/slide-motor-vibration.md).
+The STEP pulses of both motors are made by a separate real-time helper process (`step_pulser.py`), not by a loop inside the service. A loop inside the service is paused several times a second for milliseconds on this Pi, which made the motor shake. The background, the measurements, the remaining settings and the diagnostic script (`tools/slide_motor_diag.py`) are in [docs/slide-motor-vibration.md](docs/slide-motor-vibration.md).
 
-The helper needs root for real-time priority (the systemd unit runs as root). The lift motor still steps inside the service.
+There is one helper per motor. They need root for real-time priority (the systemd unit runs as root). The empty-pad speed-up is capped at 2500 pulses/s, the fastest the helper sends evenly: the slide always runs at that speed, the lift goes from 1818 to 2500 pulses/s (1.375x).
 
 ## Wiring Diagram
 

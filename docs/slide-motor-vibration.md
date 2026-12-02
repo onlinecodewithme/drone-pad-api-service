@@ -1,4 +1,4 @@
-# Slide motor vibration — investigation and fix (2 December 2026)
+# Slide and lift motor vibration — investigation and fix (2 December 2026)
 
 ## Summary
 
@@ -14,12 +14,12 @@ process (`step_pulser.py`) instead of a loop inside the service, and the
 slide speed is set to the fastest speed verified smooth, 2500 pulses/s
 (188 RPM).
 
-**Open point:** the first open through the updated service failed after
-about a second with `step pulser stopped (keepalive lost)`; that was a bug in
-the helper and is fixed (see [First run in the service](#first-run-in-the-service)).
-A full move through the service after that fix has not been confirmed yet,
-and nothing has been tested with the slide mechanism attached. See
-[Still to do](#still-to-do).
+The lift motor had the same roughness for the same reason and was moved to
+the same helper later the same day (see [Lift motor](#lift-motor)).
+
+**Status:** the slide is confirmed in the service with the mechanism
+attached. The lift change has passed the simulation tests but has **not yet
+been run on the lift**. See [Still to do](#still-to-do).
 
 ## Setup at the time
 
@@ -99,7 +99,7 @@ recorded.
 | `step_pulser.py` (new) | `StepPulser` and its helper process. The helper owns the STEP line and makes the pulses the same way as the test script. The service tells it the speed through a small block of shared memory. |
 | `gpio_manager.py` | Starts a pulser for each motor with `use_pulser`, and does not claim that motor's STEP pin itself. `disable_all_motors()` also halts the pulsers. If the helper cannot start, the motor falls back to the old in-process loop and an error is logged. |
 | `motor_controller.py` | `run_until_limit()` hands a motor with a pulser to `_run_with_pulser()`: same cancel, pause/resume, timeout and limit-switch behaviour, but it only sets the speed and polls the limit switch every 1 ms. New `MotorPulserError` if the helper stops pulsing. Each move logs pulses sent and how many were late. |
-| `config.py` | `MotorConfig.use_pulser` and `MotorConfig.min_step_delay_us`, `Settings.step_pulser_core`. Slide: 400 µs/step (was 750), pulser on, no speed-up below 400 µs. Lift: unchanged, still in-process. |
+| `config.py` | `MotorConfig.use_pulser` and `MotorConfig.min_step_delay_us`, `Settings.step_pulser_core`. Slide: 400 µs/step (was 750), pulser on, no speed-up below 400 µs. Lift: 550 µs/step as before, pulser on, speed-up capped at 400 µs. |
 | `tools/slide_motor_diag.py` (new) | The diagnostic script, see below. |
 | `tests/test_step_pulser.py` (new) | Simulation tests of the pulser-driven move with a fake helper. |
 
@@ -107,8 +107,8 @@ Behaviour that changed:
 
 - **Slide speed** is 2500 pulses/s for every move. Before it was 1333
   pulses/s, or 2000 with the empty-pad speed-up. The empty-pad speed-up no
-  longer changes the slide (it would go past the verified speed); it still
-  applies to the lift.
+  longer changes the slide (it would go past the verified speed); on the
+  lift it is capped at 2500 pulses/s.
 - **Soft start**: a slide move starts at a third of its speed and reaches
   full speed in 0.5 s (before: over 400 steps).
 - **Stopping at a limit switch** is unchanged in practice: the switch is
@@ -131,8 +131,8 @@ Safety of the helper:
 | `DRONE_PAD_OPENING_STEP_DELAY_US` | `400` | Slide step period. 400 = 2500 pulses/s = 188 RPM at 1/4 microstep |
 | `DRONE_PAD_OPENING_MIN_STEP_DELAY_US` | `400` | Shortest slide step period a speed-up may reach |
 | `DRONE_PAD_OPENING_PULSER` | `true` | Slide pulses from the real-time helper. `false` = old in-process loop |
-| `DRONE_PAD_LIFT_PULSER` | `false` | Same for the lift (not tested on the lift) |
-| `DRONE_PAD_LIFT_MIN_STEP_DELAY_US` | `0` | 0 = no limit |
+| `DRONE_PAD_LIFT_PULSER` | `true` | Same for the lift |
+| `DRONE_PAD_LIFT_MIN_STEP_DELAY_US` | `400` | Shortest lift step period a speed-up may reach. 0 = no limit |
 | `DRONE_PAD_STEP_PULSER_CORE` | `3` | CPU core the helper is pinned to |
 
 To go back to the old behaviour: `DRONE_PAD_OPENING_PULSER=false` and
@@ -164,6 +164,31 @@ real helper without a pin and checks that it keeps pulsing while the
 keepalive is refreshed and stops when it goes stale. A 60 s run of that
 (143,732 pulses) did not drop.
 
+After the fix, with the slide attached again, an open through the service
+ran the full travel: 57,127 pulses in 25.8 s at 2500 pulses/s, 1 late pulse
+(worst 556 µs).
+
+## Lift motor
+
+The lift (STEP GPIO 7, DIR 8, ENA 11) was rough in the same way: it used the
+same in-process loop. It now uses its own helper process too
+(`DRONE_PAD_LIFT_PULSER=true`, the default).
+
+| | Before | Now |
+|---|---|---|
+| Normal speed | 550 µs delay + ~25 µs loop overhead, about 1740 pulses/s | 1818 pulses/s (550 µs period) |
+| Empty-pad speed | 1.5x, about 2620 pulses/s | capped at 2500 pulses/s (400 µs), 1.375x |
+| Full travel at empty-pad speed | 48,000 - 51,500 steps in 22 - 23.5 s | expected about 20 - 21 s |
+
+The cap is `DRONE_PAD_LIFT_MIN_STEP_DELAY_US=400`: 2500 pulses/s is the
+fastest the helper sends evenly. The lift was never run unloaded with the
+diagnostic script (it sits in the mechanism between its limit switches, and
+the script reads no switches), so its speeds were kept where they were
+instead of being re-tuned.
+
+To put only the lift back on the old loop: `DRONE_PAD_LIFT_PULSER=false` and
+`DRONE_PAD_LIFT_MIN_STEP_DELAY_US=0` in `.env`.
+
 ## The diagnostic script
 
 The motor must be free to turn: the script reads no limit switches.
@@ -189,19 +214,15 @@ stage prints how even its pulses were. How to read the result:
 
 ## Still to do
 
-1. **Run the service on the motor again after the keepalive fix** (open/close
-   through the API with the motor still uncoupled) and check the per-move log
-   line `Motor OPENING: 2500 pulses/s, N pulses sent, M late`.
-2. **Test with the slide attached.** 188 RPM was only verified with no load.
-   If the slide stalls or loses steps, raise
+1. **Run the lift through the service** (open, then close) and check it is
+   smooth, reaches both limit switches, and logs
+   `Motor LIFT: 2500 pulses/s, N pulses sent, M late` with few late pulses.
+2. **Slide under load over time.** One full open at 188 RPM with the slide
+   attached went through. If it ever stalls or loses steps, raise
    `DRONE_PAD_OPENING_STEP_DELAY_US` (500 = 150 RPM, 750 = 100 RPM).
-3. **Check the slide timeout** against the new speed.
-4. **Lift motor.** It still uses the in-process loop and so has the same
-   stalls. It was not part of this work; `DRONE_PAD_LIFT_PULSER=true` moves it
-   to the helper once someone can test it.
-5. **Higher speeds or finer microstepping** need pulses made in hardware.
+3. **Higher speeds or finer microstepping** need pulses made in hardware.
    GPIO 14 can be a hardware PWM output (`PWM0_CHAN2`); that needs PWM
    enabled in `/boot/firmware/config.txt` and a reboot, and was not done.
-6. **Not checked:** whether the driver reacts to the microstep switches at
+4. **Not checked:** whether the driver reacts to the microstep switches at
    all (`--pulses 800` with a mark on the shaft shows it), and the driver's
    current setting (S4-S6).

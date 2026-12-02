@@ -145,6 +145,11 @@ class StepPulser:
     def run(self, pps: float, start_pps: float, ramp_s: float) -> None:
         """Start pulsing: from start_pps up to pps over ramp_s seconds."""
         self.keepalive()
+        # Clear the last move's counters now: a move stopped before the
+        # helper has picked it up must not report the previous move's.
+        self._qv[_STEPS] = 0
+        self._qv[_LATE] = 0
+        self._dv[_WORST] = 0.0
         self._put_d(_START, start_pps)
         self._put_d(_RAMP, ramp_s)
         self._put_d(_TARGET, pps)

@@ -209,6 +209,10 @@ class Settings:
                                        # gpio_manager.py or it's silently clamped.
             timeout_seconds=30.0,     # 30s max for full lift travel
             enable_active_low=True,
+            use_pulser=True,
+            # The empty-pad speed-up stops at 2500 pulses/s, the fastest the
+            # pulser sends evenly (so 1.375x instead of 1.5x).
+            min_step_delay_us=400,
         )
     )
 
@@ -417,8 +421,8 @@ def load_settings() -> Settings:
             step_delay_us=_env_int("DRONE_PAD_LIFT_STEP_DELAY_US", 550),
             timeout_seconds=_env_float("DRONE_PAD_LIFT_TIMEOUT_S", 30.0),
             enable_active_low=_env_bool("DRONE_PAD_LIFT_ENABLE_ACTIVE_LOW", True),
-            use_pulser=_env_bool("DRONE_PAD_LIFT_PULSER", False),
-            min_step_delay_us=_env_int("DRONE_PAD_LIFT_MIN_STEP_DELAY_US", 0),
+            use_pulser=_env_bool("DRONE_PAD_LIFT_PULSER", True),
+            min_step_delay_us=_env_int("DRONE_PAD_LIFT_MIN_STEP_DELAY_US", 400),
         ),
         switch_config=SwitchConfig(
             debounce_ms=_env_int("DRONE_PAD_SWITCH_DEBOUNCE_MS", 50),

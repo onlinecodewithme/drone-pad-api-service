@@ -214,6 +214,10 @@ check(seen[-1] == PadState.OPEN and all(f == 1.0 for _, f in speeds), f"opens at
 check(time.monotonic() - t0 < 10, "without waiting for the link to come back")
 
 print("Fast-move step timing (soft start, then ramp from the configured delay):")
+# This is the in-process loop, the fallback when a motor has no step pulser
+# (always the case in simulation). Lift the lift's speed-up cap so 2x is 2x.
+_lift_cap = settings.lift_motor_config.min_step_delay_us
+object.__setattr__(settings.lift_motor_config, "min_step_delay_us", 0)
 delays = []
 _real_pulse = gpio.step_pulse
 gpio.step_pulse = lambda motor_id, step_delay_us=None: delays.append(step_delay_us)
@@ -260,6 +264,7 @@ resumed = delays.index(slow, _START_RAMP_STEPS) if slow in delays[_START_RAMP_ST
 check(resumed > 0 and delays[resumed - 1] is None and delays[resumed + _START_RAMP_STEPS] is None,
       "slow again right after the pause, then back to the configured delay")
 gpio.step_pulse = _real_pulse
+object.__setattr__(settings.lift_motor_config, "min_step_delay_us", _lift_cap)
 
 gpio.cleanup()
 print("\nFAILED: %d" % len(FAILURES) if FAILURES else "\nALL PASSED")
